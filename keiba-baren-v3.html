@@ -179,6 +179,12 @@
   .pw-title{font-size:17px;font-weight:800;color:var(--green);text-align:center;margin-bottom:16px;}
   .pw-actions{display:flex;gap:8px;margin-top:4px;}
   .pw-actions .btn{flex:1;}
+  .scan-dialog{max-width:360px;padding:20px 16px;max-height:100%;overflow:auto;}
+  .scan-video-wrap{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:1/1;margin-bottom:10px;}
+  .scan-video-wrap video{width:100%;height:100%;object-fit:cover;display:block;}
+  .scan-video-wrap::after{content:'';position:absolute;inset:14%;border:3px solid var(--accent);border-radius:12px;pointer-events:none;}
+  .scan-status{font-size:14px;text-align:center;min-height:42px;margin-bottom:8px;}
+  .scan-status.err{color:var(--danger);font-weight:700;}
 </style>
 </head>
 <body>
@@ -328,6 +334,10 @@
   <!-- ===== VOTE ===== -->
   <section class="view active" id="view-vote">
     <div class="card">
+      <button class="btn btn-green btn-block" id="scanQrBtn">📷 幹事から届いたQRコードを読む</button>
+      <div class="hint">新しいレースに参加するときは、ここからQRコードを読み取ってください。</div>
+    </div>
+    <div class="card">
       <h2>🐴 出走馬一覧 <span class="badge" id="voteHorseCount">0頭</span></h2>
       <div id="voteHorseList"></div>
     </div>
@@ -392,6 +402,18 @@
       <button class="btn btn-ghost" id="pwCancel">キャンセル</button>
       <button class="btn btn-primary" id="pwConfirm">解除</button>
     </div>
+  </div>
+</div>
+
+<div class="pw-overlay" id="scanOverlay" style="display:none">
+  <div class="pw-dialog scan-dialog">
+    <div class="pw-title">📷 QRコードを読む</div>
+    <div class="scan-video-wrap" id="scanVideoWrap"><video id="scanVideo" playsinline muted></video></div>
+    <div class="scan-status" id="scanStatus" role="status"></div>
+    <input type="file" id="scanFile" accept="image/*" style="display:none">
+    <button class="btn btn-primary btn-block" id="scanPickBtn">🖼 写真・画像から選ぶ</button>
+    <div class="hint">LINEなどで届いたQRコードは、画像を保存してから選んでください。</div>
+    <button class="btn btn-ghost btn-block" id="scanCancel" style="margin-top:10px">閉じる</button>
   </div>
 </div>
 
@@ -526,13 +548,13 @@ function loadRaceListCache(){
 function saveRaceListCache(){ localStorage.setItem(LS_RACELIST_CACHE_KEY, JSON.stringify(raceList)); }
 
 /* ---------- Firebase REST API ---------- */
-function fbUrl(path){
-  const base=firebaseUrl.replace(/\/+$/,'');
+function fbUrl(path,db){
+  const base=(db||firebaseUrl).replace(/\/+$/,'');
   const p=String(path).replace(/^\/+/,'');
   return `${base}/${p}.json`;
 }
-async function fbGet(path){
-  const res=await fetch(fbUrl(path));
+async function fbGet(path,db){
+  const res=await fetch(fbUrl(path,db));
   if(!res.ok)throw new Error('HTTP '+res.status);
   return res.json();
 }
@@ -574,11 +596,11 @@ function parseFbVotes(fbVotes){
     }))
     .sort((a,b)=>a.updatedAt-b.updatedAt);
 }
-async function fetchRaceState(raceId){
+async function fetchRaceState(raceId,db){
   const[race,horses,votes]=await Promise.all([
-    fbGet(`races/${raceId}`),
-    fbGet(`horses/${raceId}`),
-    fbGet(`votes/${raceId}`)
+    fbGet(`races/${raceId}`,db),
+    fbGet(`horses/${raceId}`,db),
+    fbGet(`votes/${raceId}`,db)
   ]);
   if(!race)return{error:'race_not_found'};
   return{
@@ -670,11 +692,15 @@ function applyRaceState(s){
 async function refresh(showError){
   if(!firebaseUrl){setSyncStatus('未接続',false);return;}
   if(!currentRaceId)return;
+  const reqId=currentRaceId, reqDb=firebaseUrl;
+  const switched=()=>reqId!==currentRaceId||reqDb!==firebaseUrl;
   try{
-    const s=await fetchRaceState(currentRaceId);
+    const s=await fetchRaceState(reqId);
+    if(switched())return; // 通信中に別のレースへ切り替わったら、前のレースの内容は捨てる
     applyRaceState(s);
     setSyncStatus('同期済み',true);
   }catch(e){
+    if(switched())return;
     setSyncStatus('接続エラー',false);
     if(showError)toast('サーバーに接続できません');
   }
@@ -1171,6 +1197,184 @@ async function toggleRaceClosed(id,currentlyClosed){
   }
 }
 
+/* ---------- QRコードの読み取り（参加者用） ----------
+   iPhoneではホーム画面のアプリとSafariの保存データが別々なので、
+   標準カメラで読むとSafari側にしかレースが入らない。アプリ内で読み取って取り込む。 */
+const JSQR_SRC='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+const JSQR_SRI='sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx';
+let jsQrLoading=null;
+let scanStream=null;
+let scanSession=0;      // カメラを止める・始めるたびに増やし、古い読み取りを止める
+let scanOpenId=0;       // 画面を開く・閉じるたびに増やし、閉じた後の取り込みを止める
+let scanPaused=false;   // 画面を離れたためカメラを止めている
+let scanImporting=false;
+function loadJsQr(){
+  if(window.jsQR)return Promise.resolve();
+  if(!jsQrLoading){
+    jsQrLoading=new Promise((resolve,reject)=>{
+      const el=document.createElement('script');
+      el.src=JSQR_SRC; el.integrity=JSQR_SRI; el.crossOrigin='anonymous';
+      el.onload=()=>resolve();
+      el.onerror=()=>{jsQrLoading=null;el.remove();reject(new Error('jsqr_load'));};
+      document.head.appendChild(el);
+    });
+  }
+  return jsQrLoading;
+}
+function setScanStatus(text,isErr){
+  $('scanStatus').textContent=text;
+  $('scanStatus').classList.toggle('err',!!isErr);
+}
+function isScanOpen(){ return $('scanOverlay').style.display!=='none'; }
+// このアプリの参加用QR（?db=…&race=…）だけを受け付ける
+function parseRaceQr(text){
+  try{
+    const params=new URL(String(text).trim()).searchParams;
+    const db=params.get('db')||'', race=params.get('race')||'';
+    const dbUrl=new URL(db);
+    if(dbUrl.protocol!=='https:'||!/\.(firebaseio\.com|firebasedatabase\.app)$/.test(dbUrl.hostname))return null;
+    if(!/^[0-9]+$/.test(race)||!Number(race))return null;
+    return{db,raceId:Number(race)};
+  }catch(e){ return null; }
+}
+function decodeQr(source,w,h,maxSize){
+  const k=Math.min(1,maxSize/Math.max(w,h));
+  const c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(w*k)); c.height=Math.max(1,Math.round(h*k));
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,c.width,c.height);
+  ctx.drawImage(source,0,0,c.width,c.height);
+  const img=ctx.getImageData(0,0,c.width,c.height);
+  const r=window.jsQR(img.data,img.width,img.height);
+  return r?r.data:null;
+}
+// 読み取った内容を確かめてからレースを切り替える。成功したら true
+async function importRaceQr(text){
+  if(scanImporting)return false;
+  const q=parseRaceQr(text);
+  if(!q){setScanStatus('このアプリの参加用QRコードではありません',true);return false;}
+  const openId=scanOpenId;
+  scanImporting=true;
+  setScanStatus('レースを読み込んでいます…');
+  try{
+    const s=await fetchRaceState(q.raceId,q.db);
+    if(openId!==scanOpenId)return false;
+    if(s.error){setScanStatus('このレースは見つかりません（削除された可能性があります）',true);return false;}
+    const dbChanged=firebaseUrl!==q.db;
+    const raceChanged=dbChanged||currentRaceId!==q.raceId;
+    firebaseUrl=q.db; localStorage.setItem(LS_FB_URL_KEY,firebaseUrl);
+    currentRaceId=q.raceId; localStorage.setItem(LS_RACE_ID_KEY,String(currentRaceId));
+    $('firebaseUrlInput').value=firebaseUrl;
+    if(raceChanged){
+      // 前のレースの入力・集計結果を残さない
+      $('comboArea').innerHTML=''; $('resultArea').innerHTML='';
+      $('voterPick').value=''; $('voterName').value='';
+      lastBetType=null; lastUmatanPosKey=null;
+    }
+    closeScan();
+    applyRaceState(s);
+    setSyncStatus('同期済み',true);
+    startPolling();
+    if(dbChanged)refreshRaceList(false);
+    toast(`「${state.raceName||'レース'}」を読み込みました`);
+    return true;
+  }catch(e){
+    if(openId===scanOpenId)setScanStatus('読み込めませんでした。通信状況を確認してください',true);
+    return false;
+  }finally{
+    scanImporting=false;
+  }
+}
+function stopScanCamera(){
+  if(scanStream){scanStream.getTracks().forEach(t=>t.stop());scanStream=null;}
+  $('scanVideo').srcObject=null;
+}
+async function startScanCamera(resume){
+  stopScanCamera();
+  const session=++scanSession;
+  $('scanVideoWrap').style.display='';
+  if(!resume)setScanStatus('カメラを準備しています…');
+  try{ await loadJsQr(); }catch(e){
+    if(session===scanSession){$('scanVideoWrap').style.display='none';setScanStatus('読み取り機能を準備できませんでした。通信状況を確認して、開き直してください',true);}
+    return;
+  }
+  if(session!==scanSession)return;
+  const video=$('scanVideo');
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+    if(session!==scanSession){stream.getTracks().forEach(t=>t.stop());return;}
+    scanStream=stream;
+    video.srcObject=stream;
+    await video.play();
+  }catch(e){
+    if(session===scanSession){
+      stopScanCamera();
+      $('scanVideoWrap').style.display='none';
+      setScanStatus('カメラを使えません。カメラを許可するか、下のボタンから画像を選んでください',true);
+    }
+    return;
+  }
+  if(session!==scanSession)return;
+  if(!resume)setScanStatus('QRコードを枠の中に写してください');
+  let skipText=null, skipUntil=0;
+  const tick=async()=>{
+    if(session!==scanSession)return;
+    if(!scanImporting&&video.videoWidth){
+      const text=decodeQr(video,video.videoWidth,video.videoHeight,800);
+      if(text&&!(text===skipText&&Date.now()<skipUntil)){
+        if(await importRaceQr(text))return;
+        skipText=text; skipUntil=Date.now()+3000; // 同じQRを続けて読み直さない
+      }
+    }
+    setTimeout(tick,200);
+  };
+  tick();
+}
+function openScan(){
+  scanOpenId++; scanPaused=false;
+  $('scanOverlay').style.display='flex';
+  startScanCamera();
+}
+function closeScan(){
+  scanOpenId++; scanPaused=false;
+  scanSession++;
+  stopScanCamera();
+  $('scanOverlay').style.display='none';
+}
+$('scanQrBtn').addEventListener('click',openScan);
+$('scanCancel').addEventListener('click',closeScan);
+$('scanPickBtn').addEventListener('click',()=>$('scanFile').click());
+$('scanFile').addEventListener('change',async e=>{
+  const file=e.target.files[0];
+  e.target.value='';
+  if(!file)return;
+  setScanStatus('画像を読み取っています…');
+  const url=URL.createObjectURL(file);
+  try{
+    await loadJsQr();
+    const img=new Image();
+    await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(new Error('image'));img.src=url;});
+    let text=null;
+    for(const size of [1000,1800,500]){
+      text=decodeQr(img,img.naturalWidth,img.naturalHeight,size);
+      if(text)break;
+    }
+    if(!isScanOpen())return;
+    if(!text){setScanStatus('画像からQRコードを読み取れませんでした。QRコードが大きく写った画像を選んでください',true);return;}
+    await importRaceQr(text);
+  }catch(err){
+    setScanStatus(err.message==='jsqr_load'?'読み取り機能を準備できませんでした。通信状況を確認してください':'この画像は開けませんでした',true);
+  }finally{
+    URL.revokeObjectURL(url);
+  }
+});
+// 画面を離れたらカメラを止め、戻ったら再開する
+document.addEventListener('visibilitychange',()=>{
+  if(!isScanOpen())return;
+  if(document.hidden){if(scanStream){scanPaused=true;scanSession++;stopScanCamera();}}
+  else if(scanPaused){scanPaused=false;startScanCamera(true);}
+});
+
 /* ---------- VOTE ---------- */
 function horseOptions(selectedId){
   let o='<option value="">— 選択 —</option>';
@@ -1199,7 +1403,7 @@ function positionOptions(selectedPos){
 function renderComboArea(){
   const area=$('comboArea');
   if(!currentRaceId){
-    area.innerHTML='<div class="muted">参加するには幹事から共有されたQRコードを読み取ってください。</div>';
+    area.innerHTML='<div class="muted">参加するには上の「幹事から届いたQRコードを読む」から、QRコードを読み取ってください。</div>';
     $('addCombo').style.display='none';
     return;
   }
